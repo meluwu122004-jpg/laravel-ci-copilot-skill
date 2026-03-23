@@ -1,0 +1,109 @@
+name: Laravel Migration CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  migration-tests:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: migrate_test
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_USER: migrate
+          MYSQL_PASSWORD: migratepass
+        ports: [3306:3306]
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=3
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, intl, bcmath, xml, pdo_mysql
+          ini-values: post_max_size=256M, short_open_tag=On
+          coverage: pcov
+          tools: composer, laravel-pint, phpstan
+
+      - name: Cache Composer dependencies (shared)
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: ${{ runner.os }}-composer-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies (both projects)
+        run: |
+          composer install --prefer-dist --no-interaction --no-progress --optimize-autoloader --working-directory=laravel
+          composer install --prefer-dist --no-interaction --no-progress --optimize-autoloader --working-directory=codeigniter
+
+      - name: Prepare CI environment (CodeIgniter)
+        working-directory: codeigniter
+        run: |
+          cp .env.example .env.testing 2>/dev/null || true
+          php -r "file_exists('.env.testing') || copy('.env.example', '.env.testing');"
+          php -r "file_exists('.env') || copy('.env.example', '.env');"
+          php artisan key:generate --env=testing 2>/dev/null || true
+          php artisan migrate --env=testing 2>/dev/null || true   # 若有 migration
+
+      - name: Prepare Laravel environment
+        working-directory: laravel
+        run: |
+          cp .env.example .env.testing
+          php artisan key:generate --env=testing
+          php artisan config:cache --env=testing
+          php artisan migrate:fresh --env=testing
+
+      - name: Run CodeIgniter PHPUnit with coverage
+        working-directory: codeigniter
+        run: vendor/bin/phpunit --coverage-clover coverage-ci.xml
+
+      - name: Run Laravel PHPUnit with coverage
+        working-directory: laravel
+        run: vendor/bin/phpunit --coverage-clover coverage-laravel.xml
+
+      - name: Upload coverage to Codecov (optional)
+        uses: codecov/codecov-action@v4
+        with:
+          files: |
+            codeigniter/coverage-ci.xml
+            laravel/coverage-laravel.xml
+          fail_ci_if_error: false
+
+      - name: Laravel Pint (code style) – Laravel only
+        working-directory: laravel
+        run: ./vendor/bin/pint --test
+
+      - name: PHPStan (level 8) – Laravel only
+        working-directory: laravel
+        run: ./vendor/bin/phpstan analyse -l 8 app
+
+      - name: Build Docker image (optional)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          docker build -t ${{ secrets.DOCKER_REGISTRY }}/migrate-app:${{ github.sha }} .
+          echo "${{ secrets.DOCKER_REGISTRY_PASSWORD }}" | docker login ${{ secrets.DOCKER_REGISTRY }} -u ${{ secrets.DOCKER_REGISTRY_USERNAME }} --password-stdin
+          docker push ${{ secrets.DOCKER_REGISTRY }}/migrate-app:${{ github.sha }}
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-test-results
+          path: |
+            codeigniter/coverage-ci.xml
+            laravel/coverage-laravel.xml
+            laravel/build/logs/*.xml
